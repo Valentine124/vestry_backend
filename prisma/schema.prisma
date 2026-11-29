@@ -1,0 +1,228 @@
+generator client {
+  provider        = "prisma-client"
+  output          = "../generated/prisma"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ParishRole {
+  CHAIRMAN
+  MINISTER
+  TREASURER
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum IncomeEntryType {
+  INCOME
+  REVERSAL
+  ADJUSTMENT
+}
+
+enum ExpenseStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
+enum ApproverRole {
+  CHAIRMAN
+  MINISTER
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
+}
+
+model Parish {
+  id          String   @id @default(cuid())
+  instanceKey String   @unique @default("primary")
+  name        String
+  synodName   String?
+  presbyteryName String?
+  congregationName String?
+  logoUrl     String?
+  logoKey     String?
+  currencyCode String   @default("NGN")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users       User[]
+  assignments RoleAssignment[]
+  invitations Invitation[]
+  auditEvents AuditEvent[]
+  incomeEntries IncomeEntry[]
+  expenses     Expense[]
+}
+
+model User {
+  id             String   @id @default(cuid())
+  parishId       String
+  email          String   @unique
+  name           String
+  passwordHash   String?
+  sessionVersion Int      @default(0)
+  emailVerifiedAt DateTime?
+  disabledAt     DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  parish      Parish          @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  identities  AuthIdentity[]
+  assignments RoleAssignment[]
+  roleChangesMade RoleAssignment[] @relation("RoleAssignmentChangedBy")
+  auditEvents AuditEvent[]
+  invitations Invitation[]    @relation("InvitationAcceptedBy")
+  incomeEntries IncomeEntry[] @relation("IncomeRecordedBy")
+  expensesCreated Expense[] @relation("ExpenseCreatedBy")
+  expensesPaid Expense[] @relation("ExpensePaidBy")
+  expenseApprovals ExpenseApproval[]
+  invitationsSent Invitation[] @relation("InvitationCreatedBy")
+
+  @@index([parishId])
+}
+
+model AuthIdentity {
+  id                String   @id @default(cuid())
+  userId            String
+  provider          String
+  providerAccountId String
+  createdAt         DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model RoleAssignment {
+  id         String     @id @default(cuid())
+  parishId   String
+  userId     String
+  role       ParishRole
+  assignedAt DateTime   @default(now())
+  endedAt    DateTime?
+  changedById String?
+
+  parish    Parish @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  user      User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  changedBy User?  @relation("RoleAssignmentChangedBy", fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([parishId, role, endedAt])
+  @@index([userId, endedAt])
+  @@unique([parishId, role], map: "RoleAssignment_one_active_per_parish_role_key", where: raw("\"endedAt\" IS NULL"))
+}
+
+model Invitation {
+  id                 String           @id @default(cuid())
+  parishId           String
+  email              String
+  role               ParishRole
+  tokenHash          String           @unique
+  status             InvitationStatus @default(PENDING)
+  expiresAt          DateTime
+  acceptedAt         DateTime?
+  createdById        String
+  acceptedByUserId   String?
+  createdAt          DateTime         @default(now())
+
+  parish     Parish @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  createdBy  User   @relation("InvitationCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  acceptedBy User?  @relation("InvitationAcceptedBy", fields: [acceptedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([parishId, email, status])
+}
+
+model AuditEvent {
+  id         String   @id @default(cuid())
+  parishId   String
+  actorUserId String?
+  action     String
+  entityType String
+  entityId   String
+  metadata   Json?
+  occurredAt DateTime @default(now())
+
+  parish Parish @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  actor  User?  @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([parishId, occurredAt])
+  @@index([entityType, entityId])
+  @@index([actorUserId, occurredAt])
+}
+
+model IncomeEntry {
+  id             String          @id @default(cuid())
+  parishId       String
+  recordedById   String
+  correctionOfId String?
+  entryType      IncomeEntryType @default(INCOME)
+  occurredAt     DateTime
+  category       String          @db.VarChar(120)
+  description    String
+  // Amount is a signed effect on the balance: income is positive, reversals negative.
+  amount         Decimal         @db.Decimal(18, 2)
+  createdAt      DateTime        @default(now())
+
+  parish      Parish       @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  recordedBy  User         @relation("IncomeRecordedBy", fields: [recordedById], references: [id], onDelete: Restrict)
+  correctionOf IncomeEntry? @relation("IncomeCorrections", fields: [correctionOfId], references: [id], onDelete: Restrict)
+  corrections  IncomeEntry[] @relation("IncomeCorrections")
+
+  @@index([parishId, occurredAt])
+  @@index([parishId, category, occurredAt])
+  @@index([recordedById, createdAt])
+  @@index([correctionOfId])
+}
+
+model Expense {
+  id          String        @id @default(cuid())
+  parishId    String
+  createdById String
+  paidById    String?
+  expenseDate DateTime
+  category    String        @db.VarChar(120)
+  description String
+  payee       String        @db.VarChar(200)
+  receiptUrl  String?
+  amount      Decimal       @db.Decimal(18, 2)
+  status      ExpenseStatus @default(PENDING)
+  paidAt      DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  parish    Parish @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  createdBy User   @relation("ExpenseCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  paidBy    User?  @relation("ExpensePaidBy", fields: [paidById], references: [id], onDelete: Restrict)
+  approvals ExpenseApproval[]
+
+  @@index([parishId, expenseDate])
+  @@index([parishId, status, expenseDate])
+  @@index([createdById, createdAt])
+}
+
+model ExpenseApproval {
+  id         String           @id @default(cuid())
+  expenseId  String
+  approverId String
+  role       ApproverRole
+  decision   ApprovalDecision
+  actedAt    DateTime         @default(now())
+
+  expense  Expense @relation(fields: [expenseId], references: [id], onDelete: Restrict)
+  approver User    @relation(fields: [approverId], references: [id], onDelete: Restrict)
+
+  @@unique([expenseId, role])
+  @@index([approverId, actedAt])
+}
+
