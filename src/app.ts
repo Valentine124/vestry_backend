@@ -9,6 +9,7 @@ import helmet from "helmet";
 import { env } from "./config/env.js";
 import { authRouter } from "./routes/auth.routes.js";
 import { financialRouter } from "./routes/financial.routes.js";
+import { expenseBatchesRouter } from "./routes/expense-batches.routes.js";
 import { invitationsRouter } from "./routes/invitations.routes.js";
 import { reportsRouter } from "./routes/reports.routes.js";
 import { parishRouter } from "./routes/parish.routes.js";
@@ -49,6 +50,7 @@ app.get("/api/v1/health", rateLimit({ limit: 60, windowMs: 60_000 }), (_req, res
 app.use("/api/v1/setup", setupRouter);
 app.use("/api/v1/invitations", invitationsRouter);
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/financial/expense-batches", expenseBatchesRouter);
 app.use("/api/v1/financial", financialRouter);
 app.use("/api/v1/reports", reportsRouter);
 app.use("/api/v1/court-returns", courtReturnsRouter);

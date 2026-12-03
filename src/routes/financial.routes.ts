@@ -5,6 +5,7 @@ import { z } from "zod";
 import { prisma } from "../db/prisma.js";
 import { requireAuth, requireRole } from "../middleware/auth.middleware.js";
 import { COURT_INCOME_CATEGORIES, resolveCourtIncomeCategory } from "../services/court-categories.js";
+import { createExpenseBatch, deletePendingExpense, markExpenseBatchPaid, recordExpenseBatchApproval } from "../services/expense-batch.service.js";
 
 const router = Router();
 const decimalPattern = /^(?:0|[1-9]\d{0,15})(?:\.\d{1,2})?$/;
@@ -184,6 +185,7 @@ router.get("/expenses", async (req, res) => {
     prisma.expense.findMany({
       where,
       include: {
+        batch: { select: { id: true, status: true, approvals: { select: { role: true, decision: true, actedAt: true } } } },
         approvals: {
           include: { approver: { select: { id: true, name: true } } },
           orderBy: { actedAt: "asc" },
@@ -204,49 +206,15 @@ router.post("/expenses", requireRole("TREASURER"), async (req: Request, res: Res
   const parsed = expenseSchema.safeParse(req.body);
   if (!parsed.success) return sendValidationError(res, parsed.error);
 
-  const created = await prisma.$transaction(async (tx) => {
-    const expense = await tx.expense.create({
-      data: {
-        parishId: auth.parishId,
-        createdById: auth.userId,
-        expenseDate: toDate(parsed.data.expenseDate),
-        category: parsed.data.category,
-        description: parsed.data.description,
-        payee: parsed.data.payee,
-        amount: new Prisma.Decimal(parsed.data.amount),
-      },
-    });
-    await tx.auditEvent.create({
-      data: { parishId: auth.parishId, actorUserId: auth.userId, action: "EXPENSE_RECORDED", entityType: "Expense", entityId: expense.id },
-    });
-    return expense;
-  });
-
-  res.status(201).json({ expense: created });
+  const created = await createExpenseBatch({ parishId: auth.parishId, actorUserId: auth.userId, expenses: [parsed.data] });
+  res.status(201).json({ expense: created.expenses[0], batchId: created.batch.id, batchStatus: created.batch.status });
 });
 
 router.delete("/expenses/:id", requireRole("TREASURER"), async (req: Request<{ id: string }>, res) => {
   const auth = res.locals.auth;
   if (!auth) return;
 
-  const result = await prisma.$transaction(async (tx) => {
-    const locked = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT "id" FROM "Expense"
-      WHERE "id" = ${req.params["id"]} AND "parishId" = ${auth.parishId}
-      FOR UPDATE
-    `;
-    if (locked.length === 0) return { kind: "not-found" as const };
-    const expense = await tx.expense.findUnique({ where: { id: req.params["id"] }, select: { id: true, status: true } });
-    if (!expense) return { kind: "not-found" as const };
-    const approvalCount = await tx.expenseApproval.count({ where: { expenseId: expense.id } });
-    if (expense.status !== "PENDING" || approvalCount > 0) return { kind: "locked" as const };
-
-    await tx.auditEvent.create({
-      data: { parishId: auth.parishId, actorUserId: auth.userId, action: "EXPENSE_DELETED", entityType: "Expense", entityId: expense.id },
-    });
-    await tx.expense.delete({ where: { id: expense.id } });
-    return { kind: "deleted" as const };
-  });
+  const result = await deletePendingExpense({ parishId: auth.parishId, actorUserId: auth.userId, expenseId: req.params["id"] });
 
   if (result.kind === "not-found") return res.status(404).json({ error: { code: "EXPENSE_NOT_FOUND", message: "Expense not found" } });
   if (result.kind === "locked") return res.status(409).json({ error: { code: "EXPENSE_LOCKED", message: "An expense cannot be deleted after either approver has acted" } });
@@ -263,6 +231,23 @@ router.post("/expenses/:id/approvals", async (req: Request<{ id: string }>, res:
   const approvalRole = parsed.data.role ?? (availableRoles.length === 1 ? availableRoles[0] : undefined);
   if (!approvalRole) return res.status(400).json({ error: { code: "APPROVAL_ROLE_REQUIRED", message: "Choose whether you are approving as chairman or minister" } });
   if (!availableRoles.includes(approvalRole)) return res.status(403).json({ error: { code: "FORBIDDEN", message: "You do not hold the selected approving role" } });
+
+  const expenseBatch = await prisma.expense.findFirst({ where: { id: req.params["id"], parishId: auth.parishId }, select: { batchId: true } });
+  if (!expenseBatch) return res.status(404).json({ error: { code: "EXPENSE_NOT_FOUND", message: "Expense not found" } });
+  if (expenseBatch.batchId) {
+    const batchResult = await recordExpenseBatchApproval({
+      parishId: auth.parishId,
+      batchId: expenseBatch.batchId,
+      actorUserId: auth.userId,
+      role: approvalRole,
+      decision: parsed.data.decision,
+    });
+    if (batchResult.kind === "not-found") return res.status(404).json({ error: { code: "EXPENSE_BATCH_NOT_FOUND", message: "Expense batch not found" } });
+    if (batchResult.kind === "not-pending") return res.status(409).json({ error: { code: "EXPENSE_BATCH_NOT_PENDING", message: "This batch is no longer awaiting approval" } });
+    if (batchResult.kind === "already-acted") return res.status(409).json({ error: { code: "APPROVAL_ALREADY_RECORDED", message: "Your role has already acted on this batch" } });
+    if (batchResult.kind === "empty") return res.status(409).json({ error: { code: "EMPTY_EXPENSE_BATCH", message: "An empty expense batch cannot be approved" } });
+    return res.status(200).json({ batch: batchResult.batch });
+  }
 
   const result = await prisma.$transaction(async (tx) => {
     const locked = await tx.$queryRaw<Array<{ id: string }>>`
@@ -310,6 +295,15 @@ router.post("/expenses/:id/approvals", async (req: Request<{ id: string }>, res:
 router.post("/expenses/:id/paid", requireRole("TREASURER"), async (req: Request<{ id: string }>, res: Response) => {
   const auth = res.locals.auth;
   if (!auth) return;
+
+  const expenseBatch = await prisma.expense.findFirst({ where: { id: req.params["id"], parishId: auth.parishId }, select: { batchId: true } });
+  if (!expenseBatch) return res.status(404).json({ error: { code: "EXPENSE_NOT_FOUND", message: "Expense not found" } });
+  if (expenseBatch.batchId) {
+    const batchResult = await markExpenseBatchPaid({ parishId: auth.parishId, batchId: expenseBatch.batchId, actorUserId: auth.userId });
+    if (batchResult.kind === "not-found") return res.status(404).json({ error: { code: "EXPENSE_BATCH_NOT_FOUND", message: "Expense batch not found" } });
+    if (batchResult.kind === "not-approved") return res.status(409).json({ error: { code: "EXPENSE_BATCH_NOT_APPROVED", message: "Both the chairman and minister must approve the full batch before payment" } });
+    return res.status(200).json({ batch: batchResult.batch });
+  }
 
   const result = await prisma.$transaction(async (tx) => {
     const locked = await tx.$queryRaw<Array<{ id: string }>>`

@@ -34,6 +34,13 @@ enum ExpenseStatus {
   PAID
 }
 
+enum ExpenseBatchStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
 enum ApproverRole {
   CHAIRMAN
   MINISTER
@@ -63,6 +70,7 @@ model Parish {
   auditEvents AuditEvent[]
   incomeEntries IncomeEntry[]
   expenses     Expense[]
+  expenseBatches ExpenseBatch[]
 }
 
 model User {
@@ -87,6 +95,8 @@ model User {
   expensesCreated Expense[] @relation("ExpenseCreatedBy")
   expensesPaid Expense[] @relation("ExpensePaidBy")
   expenseApprovals ExpenseApproval[]
+  expenseBatchesCreated ExpenseBatch[] @relation("ExpenseBatchCreatedBy")
+  expenseBatchApprovals ExpenseBatchApproval[]
   invitationsSent Invitation[] @relation("InvitationCreatedBy")
 
   @@index([parishId])
@@ -188,6 +198,7 @@ model IncomeEntry {
 model Expense {
   id          String        @id @default(cuid())
   parishId    String
+  batchId     String?
   createdById String
   paidById    String?
   expenseDate DateTime
@@ -202,13 +213,48 @@ model Expense {
   updatedAt   DateTime      @updatedAt
 
   parish    Parish @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  batch     ExpenseBatch? @relation(fields: [batchId, parishId], references: [id, parishId], onDelete: Cascade)
   createdBy User   @relation("ExpenseCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
   paidBy    User?  @relation("ExpensePaidBy", fields: [paidById], references: [id], onDelete: Restrict)
   approvals ExpenseApproval[]
 
   @@index([parishId, expenseDate])
   @@index([parishId, status, expenseDate])
+  @@index([batchId, expenseDate])
   @@index([createdById, createdAt])
+}
+
+model ExpenseBatch {
+  id          String             @id @default(cuid())
+  parishId    String
+  createdById String
+  status      ExpenseBatchStatus @default(PENDING)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  parish    Parish                 @relation(fields: [parishId], references: [id], onDelete: Restrict)
+  createdBy User                   @relation("ExpenseBatchCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  expenses  Expense[]
+  approvals ExpenseBatchApproval[]
+
+  @@unique([id, parishId])
+  @@index([parishId, status, createdAt])
+  @@index([createdById, createdAt])
+}
+
+model ExpenseBatchApproval {
+  id         String           @id @default(cuid())
+  batchId    String
+  approverId String
+  role       ApproverRole
+  decision   ApprovalDecision
+  actedAt    DateTime         @default(now())
+
+  batch    ExpenseBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  approver User         @relation(fields: [approverId], references: [id], onDelete: Restrict)
+
+  @@unique([batchId, role])
+  @@index([approverId, actedAt])
 }
 
 model ExpenseApproval {

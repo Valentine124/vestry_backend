@@ -45,16 +45,19 @@ Sign in with `POST /api/v1/auth/login`, Google at `GET /api/v1/auth/google`, or 
 
 ## Financial API
 
-All signed-in parish roles can view financial entries. Only the treasurer can create income, create expenses, correct income, delete an expense before either approver has acted, and mark an approved expense paid. The chairman and minister submit one approval decision each at `POST /api/v1/financial/expenses/:id/approvals`; both must approve before the treasurer can mark it paid. Rejected entries remain recorded.
+All signed-in parish roles can view financial entries. Only the treasurer can create income, create expense batches, correct income, delete an expense or batch before either approver has acted, and mark an approved batch paid. A Chairman or Minister approval/rejection applies to the entire batch. Both roles must approve before payment; either role can reject the whole batch. Once either role acts, the batch and its expenses cannot be deleted. Rejected entries remain recorded.
 
 - `GET /api/v1/financial/income?from=YYYY-MM-DD&to=YYYY-MM-DD`
 - `POST /api/v1/financial/income` with `occurredAt`, `category`, `description`, and a positive decimal `amount` string.
 - `POST /api/v1/financial/income/:id/corrections` with `entryType` (`REVERSAL` or `ADJUSTMENT`), `occurredAt`, `description`, and a signed decimal `amount` string.
 - `GET /api/v1/financial/expenses?from=YYYY-MM-DD&to=YYYY-MM-DD`
-- `POST /api/v1/financial/expenses` with `expenseDate`, `category`, `description`, `payee`, and a positive decimal `amount` string.
-- `DELETE /api/v1/financial/expenses/:id` before any approval decision.
-- `POST /api/v1/financial/expenses/:id/approvals` with `decision` (`APPROVED` or `REJECTED`). If the user holds both approving roles, include `role` (`CHAIRMAN` or `MINISTER`).
-- `POST /api/v1/financial/expenses/:id/paid` after both approvals.
+- `POST /api/v1/financial/expense-batches` with `{ "expenses": [{ "expenseDate", "category", "description", "payee", "amount" }] }`. Submit 1 to 100 expense rows as one approval batch.
+- `GET /api/v1/financial/expense-batches?from=YYYY-MM-DD&to=YYYY-MM-DD&limit=50&offset=0` lists batches. Date filters select batches with at least one expense in the period; the result includes every expense in each selected batch.
+- `GET /api/v1/financial/expense-batches/:id` returns a batch, all its expenses, and its approval decisions.
+- `DELETE /api/v1/financial/expense-batches/:id` deletes the full batch only before either approving role has acted. An individual expense can also be removed with `DELETE /api/v1/financial/expenses/:id` before an approval decision.
+- `POST /api/v1/financial/expense-batches/:id/approvals` with `decision` (`APPROVED` or `REJECTED`). If the user holds both approving roles, include `role` (`CHAIRMAN` or `MINISTER`). Each role can act once per batch. Both roles must approve; one rejection rejects all expenses in the batch.
+- `POST /api/v1/financial/expense-batches/:id/paid` marks every expense in an approved batch as paid in one transaction, with the same payment timestamp and Treasurer.
+- `POST /api/v1/financial/expenses` still accepts one expense and creates a one-expense batch. The existing `/expenses/:id/approvals` and `/expenses/:id/paid` routes also apply to the full batch when that expense belongs to a batch.
 
 Amounts are JSON strings to avoid floating-point rounding. `from` and `to` date filters are inclusive.
 
@@ -87,7 +90,7 @@ Report date boundaries use Africa/Lagos time. Expenses are included by their pay
 - Sessions are persisted in PostgreSQL. A new sign-in increments the user's session version and invalidates that user's previous sessions. Role transfers also invalidate affected users' sessions.
 - Parish financial amounts use exact two-decimal NGN values.
 - Income rows are permanent; reversals use negative amounts and adjustments record a signed difference, linked to the original entry when applicable.
-- Expense rows retain chairman and minister decisions. The database prevents deleting any expense with an approval decision.
+- Expense batches retain one Chairman and one Minister decision. Batch payment marks every included expense paid atomically. Database constraints prevent deleting an acted-on batch or its expenses.
 - Expense categories and custom income categories are free text supplied by the treasurer. The income category picker can also load the built-in court-return categories from `GET /api/v1/financial/income/categories`.
 - D1/D2 weekly court returns use only the seven standard categories documented above; custom income categories do not affect their totals or percentage calculations.
 
